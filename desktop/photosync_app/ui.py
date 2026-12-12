@@ -269,13 +269,17 @@ class App:
             self.log(error, "error")
             self.status.configure(text="Backup didn't finish.")
         uploaded, failed = summary.get("uploaded", 0), len(summary.get("failed", []))
+        icloud_only = summary.get("icloud_only", 0)
+        icloud_note = (f" {icloud_only:,} more {'are' if icloud_only != 1 else 'is'} only in iCloud and "
+                       f"couldn't be backed up." if icloud_only else "")
         if status == "no_changes":
-            self.status.configure(text="Everything is already backed up.")
-            self.log("Everything is already backed up.", "ok")
+            text = "Everything on the phone is already backed up." + icloud_note
+            self.status.configure(text=text)
+            self.log(text, "warn" if icloud_only else "ok")
         elif status == "success":
             text = f"Done: backed up {uploaded:,} new photo{'s' if uploaded != 1 else ''} ({fmt_bytes(summary.get('bytes', 0))})."
-            self.status.configure(text=text)
-            self.log(text, "ok")
+            self.status.configure(text=text + icloud_note)
+            self.log(text + icloud_note, "warn" if icloud_only else "ok")
         elif status == "partial":
             text = f"Backed up {uploaded:,}, but {failed:,} couldn't be sent. Press Back up now to try them again."
             self.status.configure(text=text)

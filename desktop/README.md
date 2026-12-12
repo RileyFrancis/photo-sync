@@ -57,4 +57,10 @@ Releases are built by GitHub Actions (`.github/workflows/build-desktop.yml`). To
   then streams each new file in 8 MB pieces through the server's resumable upload API
   (`/api/<udid>/upload/...`). It sends the file's path on the phone and the phone's SHA-1 along with it.
 - `ui.py` is the Tkinter window; `config.py` holds the settings.
-- Files land on the server under `Uploads/DCIM/...` for that phone and show up in the gallery.
+- Photos are read from the camera roll (`DCIM/`) and from `PhotoData/CPLAssets/`, where the phone
+  keeps originals it downloaded from iCloud Photos. The phone's Photos database decides what's
+  skipped (hidden, Recently Deleted, leftovers that aren't in the library) and how many photos are
+  only in iCloud, which can't be read off the phone; each run warns about those.
+- Files land on the server under `Uploads/DCIM/...` or `Uploads/PhotoData/CPLAssets/...` for that
+  phone and show up in the gallery. Deploy the server first: older servers reject the iCloud
+  folder's paths.

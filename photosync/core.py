@@ -38,19 +38,26 @@ def read_json(path):
         return {}
 
 
-def index_dcim(base_dir):
-    """{path relative to base_dir: size} for every file under base_dir/DCIM.
+# Folders on the phone that hold photo library files: the camera roll, and originals the phone
+# downloaded from iCloud Photos (PhotoData/CPLAssets/group12/<UUID>.JPG). Backups keep these paths.
+# Kept in sync with PHOTO_FOLDERS in desktop/photosync_app/phone.py.
+PHONE_FOLDERS = ("DCIM", "PhotoData/CPLAssets")
+
+
+def index_phone_files(base_dir):
+    """{path relative to base_dir: size} for every file under base_dir's PHONE_FOLDERS.
     Dotfiles are skipped (temp files from an interrupted copy)."""
     sizes = {}
-    for root, _, files in os.walk(os.path.join(base_dir, "DCIM")):
-        for name in files:
-            if name.startswith("."):
-                continue
-            path = os.path.join(root, name)
-            try:
-                sizes[os.path.relpath(path, base_dir)] = os.path.getsize(path)
-            except OSError:
-                pass
+    for folder in PHONE_FOLDERS:
+        for root, _, files in os.walk(os.path.join(base_dir, *folder.split("/"))):
+            for name in files:
+                if name.startswith("."):
+                    continue
+                path = os.path.join(root, name)
+                try:
+                    sizes[os.path.relpath(path, base_dir)] = os.path.getsize(path)
+                except OSError:
+                    pass
     return sizes
 
 

@@ -1,11 +1,16 @@
 """One backup run: read new photos off the phone and send them straight to the server.
 
+Photos come from the camera roll (DCIM) and from the folder where the phone keeps originals it
+downloaded from iCloud Photos. Photos that are only in iCloud (with "Optimize iPhone Storage" on)
+aren't on the phone, so they can't be sent; the run reports how many there are.
+
 Nothing is stored on this computer except a cached copy of the phone's Photos database, used to
-skip hidden and recently deleted photos. Each file is streamed from the phone to the server in 8 MB pieces using the
+skip hidden and recently deleted photos and to find photos that are only in iCloud. Each file is streamed from the phone to the server in 8 MB pieces using the
 server's resumable upload API, then checked against the SHA-1 the phone computes for it.
 """
 
 import asyncio
+import datetime
 import os
 import posixpath
 import time
@@ -59,7 +64,8 @@ class Backup:
         self.r = reporter
         self.cancel = cancel  # threading.Event
         self.cache_dir = cache_dir
-        self.summary = {"status": None, "uploaded": 0, "already": 0, "failed": [], "bytes": 0, "phone": None}
+        self.summary = {"status": None, "uploaded": 0, "already": 0, "failed": [], "bytes": 0, "phone": None,
+                        "icloud_only": 0}
 
     def run(self):
         """Run the whole backup (blocking). Returns the summary dict."""
@@ -96,25 +102,31 @@ class Backup:
 
             started = time.monotonic()
             self.r.stage("Listing photos on the phone…")
-            listing = await phone.list_dcim(
+            listing = await phone.list_photos(
                 skip=lambda p: p in on_server or posixpath.splitext(p)[1].upper() not in KINDS,
                 on_progress=lambda n: self.r.stage(f"Listing photos on the phone… {n:,} files "
                                                    f"({fmt_duration(time.monotonic() - started)})"))
+            library = await phone.check_library(listing, os.path.join(self.cache_dir, udid, "photos-db"),
+                                                on_stage=self.r.stage)
+            self._check_cancel()
             wanted = {p: m for p, m in listing.items()
                       if p not in on_server and posixpath.splitext(p)[1].upper() in KINDS}
             empty = [p for p, m in wanted.items() if not m["size"]]
             wanted = {p: m for p, m in wanted.items() if m["size"]}
             if empty:
                 self.r.log(f"Skipping {len(empty)} empty file(s) on the phone.", "warn")
-            if wanted:
-                excluded = await phone.excluded_paths(wanted, os.path.join(self.cache_dir, udid, "photos-db"),
-                                                      on_stage=self.r.stage)
-                wanted = {p: m for p, m in wanted.items() if p not in excluded}
-                note = f" ({len(excluded):,} hidden or recently deleted skipped)" if excluded else ""
-            else:
-                note = ""
+            excluded = [p for p in wanted if p in library.excluded]
+            not_in_library = [p for p in wanted if p in library.not_in_library]
+            if not_in_library:
+                self.r.log(f"Skipping {len(not_in_library):,} file(s) in the phone's iCloud folder that "
+                           f"aren't in the Photos library.", "warn")
+            # A file from the iCloud folder is dated by its capture time: its own date is the download.
+            wanted = {p: {**m, "mtime": library.taken.get(p, m["mtime"])} for p, m in wanted.items()
+                      if p not in library.excluded and p not in library.not_in_library}
+            note = f" ({len(excluded):,} hidden or recently deleted skipped)" if excluded else ""
             photos = sum(1 for p in listing if posixpath.splitext(p)[1].upper() in KINDS)
             self.r.log(f"{photos:,} photos and videos on the phone, {len(wanted):,} not backed up yet{note}.")
+            self._report_icloud_only(library.icloud_only)
             if not wanted:
                 s["status"] = "no_changes"
                 return s
@@ -138,6 +150,17 @@ class Backup:
             if phone:
                 await phone.close()
             await client.close()
+
+    def _report_icloud_only(self, icloud_only):
+        """Warn about library photos that are only in iCloud: they can't be read off the phone."""
+        self.summary["icloud_only"] = len(icloud_only)
+        if not icloud_only:
+            return
+        years = sorted({datetime.date.fromtimestamp(when).year for when, _ in icloud_only if when})
+        span = (f" from {years[0]}" if len(years) == 1 else f" from {years[0]} to {years[-1]}") if years else ""
+        self.r.log(f"{len(icloud_only):,} photos and videos{span} are only in iCloud, not on the phone, so they "
+                   f"weren't backed up. To include them, on the iPhone turn on Settings → Photos → "
+                   f"Download and Keep Originals, wait for them to download, then back up again.", "warn")
 
     async def _upload_all(self, phone, client, udid, wanted):
         s = self.summary

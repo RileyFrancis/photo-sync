@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 from contextlib import closing
+from typing import NamedTuple
 
 from pymobiledevice3 import exceptions as pmd_exc
 from pymobiledevice3.lockdown import create_using_usbmux
@@ -21,6 +22,12 @@ from pymobiledevice3.usbmux import list_devices
 
 QUICK_BYTES = 64 * 1024  # must match photosync/uploads.py quick_fingerprint on the server
 PHOTOS_DB_FILES = ("Photos.sqlite", "Photos.sqlite-wal", "Photos.sqlite-shm")
+# Where the phone keeps photo and video files: the camera roll, and originals it downloaded from
+# iCloud Photos, which are named by ID (group12/<UUID>.JPG) rather than IMG_1234.
+# Kept in sync with PHONE_FOLDERS in photosync/core.py (the server accepts only these).
+PHOTO_FOLDERS = ("DCIM", "PhotoData/CPLAssets")
+ICLOUD_FOLDER = "PhotoData/CPLAssets"
+APPLE_EPOCH = 978307200  # the Photos database counts time in seconds from 2001-01-01 UTC
 
 
 class PhoneError(Exception):
@@ -99,33 +106,40 @@ class Phone:
 
     # ------------------------------------------------ listing
 
-    async def list_dcim(self, skip=lambda path: False, on_progress=None):
-        """{path: {"size", "mtime"}} for camera-roll files, e.g. "DCIM/100APPLE/IMG_0001.HEIC".
-        Files for which skip(path) is true are listed with size None and not stat'ed (much faster:
-        each stat is a round trip to the phone)."""
+    async def list_photos(self, skip=lambda path: False, on_progress=None):
+        """{path: {"size", "mtime"}} for the files in PHOTO_FOLDERS, e.g. "DCIM/100APPLE/IMG_0001.HEIC"
+        or "PhotoData/CPLAssets/group12/<UUID>.JPG". Files for which skip(path) is true are listed
+        with size None and not stat'ed (much faster: each stat is a round trip to the phone)."""
         found = {}
-        for folder in sorted(await self.afc.listdir("/DCIM")):
-            if folder in (".", "..", "") or folder.startswith("."):
-                continue
-            base = f"/DCIM/{folder}"
+        for top in PHOTO_FOLDERS:
             try:
-                names = await self.afc.listdir(base)
+                folders = await self.afc.listdir("/" + top)
             except pmd_exc.AfcException:
-                continue  # not a folder
-            for name in names:
-                if name in (".", "..", "") or name.startswith("."):
+                if top == "DCIM":
+                    raise
+                continue  # nothing downloaded from iCloud on this phone
+            for folder in sorted(folders):
+                if folder in (".", "..", "") or folder.startswith("."):
                     continue
-                path = f"DCIM/{folder}/{name}"
-                if skip(path):
-                    found[path] = {"size": None, "mtime": None}
-                else:
-                    st = await self.afc.stat("/" + path)
-                    if st.get("st_ifmt") == "S_IFDIR":
+                base = f"/{top}/{folder}"
+                try:
+                    names = await self.afc.listdir(base)
+                except pmd_exc.AfcException:
+                    continue  # not a folder
+                for name in names:
+                    if name in (".", "..", "") or name.startswith("."):
                         continue
-                    when = st.get("st_birthtime") or st.get("st_mtime")
-                    found[path] = {"size": st["st_size"], "mtime": when.timestamp() if when else None}
-                if on_progress and len(found) % 100 == 0:
-                    on_progress(len(found))
+                    path = f"{top}/{folder}/{name}"
+                    if skip(path):
+                        found[path] = {"size": None, "mtime": None}
+                    else:
+                        st = await self.afc.stat("/" + path)
+                        if st.get("st_ifmt") == "S_IFDIR":
+                            continue
+                        when = st.get("st_birthtime") or st.get("st_mtime")
+                        found[path] = {"size": st["st_size"], "mtime": when.timestamp() if when else None}
+                    if on_progress and len(found) % 100 == 0:
+                        on_progress(len(found))
         return found
 
     # ------------------------------------------------ reading
@@ -152,15 +166,49 @@ class Phone:
         digest = await self.afc.get_file_hash("/" + path)
         return digest.hex() if len(digest) == 20 else None
 
-    # ------------------------------------------------ hidden / recently deleted photos
+    # ------------------------------------------------ the Photos library
 
-    async def excluded_paths(self, paths, cache_dir, on_stage=None):
-        """Paths among `paths` that belong to items hidden in the Photos app or sitting in Recently
-        Deleted (including a Live Photo's clip and edited copies). Raises PhoneError if that can't
-        be worked out, so a backup never sends those photos by accident.
+    async def check_library(self, paths, cache_dir, on_stage=None):
+        """Compare the files listed by list_photos with the phone's Photos library. Raises PhoneError
+        if the library can't be read, so a backup never sends hidden or deleted photos by accident.
 
         The phone's Photos database (often ~1 GB) is cached in cache_dir and only re-read when
         it changes; the write-ahead log (recent changes) is always re-read."""
+        db_path = await self._sync_photos_db(cache_dir, on_stage)
+        try:
+            # Read-only, so SQLite doesn't fold the log into the cached main file on close.
+            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
+                rows = db.execute(
+                    "SELECT ZDIRECTORY, ZFILENAME, ZHIDDEN = 1 OR ZTRASHEDSTATE != 0, ZDATECREATED FROM ZASSET "
+                    "WHERE " + " OR ".join("ZDIRECTORY LIKE ?" for _ in PHOTO_FOLDERS),
+                    [f + "/%" for f in PHOTO_FOLDERS]).fetchall()
+        except sqlite3.Error as e:
+            raise PhoneError(f"Couldn't read the phone's Photos library to find hidden and deleted photos ({e}). "
+                             f"Stopping so they aren't backed up by mistake.") from e
+
+        excluded_keys, visible = set(), {}  # visible: {asset key: (capture time or None, path)}
+        for d, f, excluded, created in rows:
+            if not (d and f):
+                continue
+            key = asset_key(f"{d}/{f}")
+            if excluded:
+                excluded_keys.add(key)
+            else:
+                visible[key] = (created + APPLE_EPOCH if created is not None else None, f"{d}/{f}")
+        keys = {p: asset_key(p) for p in paths}
+        in_icloud_folder = {p for p in paths if p.startswith(ICLOUD_FOLDER + "/")}
+        on_phone = set(keys.values())
+        return LibraryCheck(
+            excluded={p for p, k in keys.items() if k in excluded_keys},
+            # Files the phone keeps in its iCloud folder that aren't a photo in the library
+            # (leftovers): only photos that are in the library are backed up from there.
+            not_in_library={p for p in in_icloud_folder if keys[p] not in visible and keys[p] not in excluded_keys},
+            taken={p: visible[keys[p]][0] for p in in_icloud_folder if keys[p] in visible and visible[keys[p]][0]},
+            icloud_only=sorted((when or 0, path) for k, (when, path) in visible.items() if k not in on_phone),
+        )
+
+    async def _sync_photos_db(self, cache_dir, on_stage):
+        """Copy the phone's Photos database into cache_dir if it changed. Returns its path."""
         os.makedirs(cache_dir, exist_ok=True)
         try:
             for name in PHOTOS_DB_FILES:
@@ -184,16 +232,10 @@ class Phone:
                 await self._pull(src, dst + ".tmp", st["st_size"])
                 os.utime(dst + ".tmp", (mtime, mtime))
                 os.replace(dst + ".tmp", dst)
-            db_path = os.path.join(cache_dir, "Photos.sqlite")
-            # Read-only, so SQLite doesn't fold the log into the cached main file on close.
-            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
-                rows = db.execute("SELECT ZDIRECTORY, ZFILENAME FROM ZASSET "
-                                  "WHERE ZHIDDEN = 1 OR ZTRASHEDSTATE != 0").fetchall()
-        except (OSError, sqlite3.Error, pmd_exc.PyMobileDevice3Exception) as e:
+        except (OSError, pmd_exc.PyMobileDevice3Exception) as e:
             raise PhoneError(f"Couldn't read the phone's Photos library to find hidden and deleted photos ({explain(e)}). "
                              f"Stopping so they aren't backed up by mistake.") from e
-        excluded_keys = {asset_key(f"{d}/{f}") for d, f in rows if d and f}
-        return {p for p in paths if asset_key(p) in excluded_keys}
+        return os.path.join(cache_dir, "Photos.sqlite")
 
     async def _pull(self, src, dst, size, chunk=4 << 20):
         handle = await self.afc.fopen(src, "r")
@@ -208,6 +250,15 @@ class Phone:
                     offset += len(data)
         finally:
             await self.afc.fclose(handle)
+
+
+class LibraryCheck(NamedTuple):
+    excluded: set        # listed files that are hidden or in Recently Deleted: never backed up
+    not_in_library: set  # listed files in the iCloud folder that aren't a photo in the library
+    taken: dict          # {path: capture time} for files in the iCloud folder, whose file time is
+                         # only when they were downloaded
+    icloud_only: list    # (capture time, path) for photos in the library with no file on the phone:
+                         # they're only in iCloud ("Optimize iPhone Storage"), so can't be backed up
 
 
 # IMG_1234.HEIC, IMG_1234.MOV (Live Photo clip), IMG_1234.AAE (edit data) and IMG_E1234.HEIC

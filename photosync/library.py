@@ -476,7 +476,7 @@ class Library:
         """Delete these items, plus a Live Photo's clip with its still. Files are moved to the
         trash in the upload folder (emptied after TRASH_DAYS); ones that can't be moved (the old
         read-only backup on the server) are just left out of the gallery from now on.
-        Returns how many files were deleted and {phone path (DCIM/...): size} for them, so the
+        Returns how many files were deleted and {phone path (DCIM/... etc.): size} for them, so the
         desktop app can be told not to send them again."""
         if not ids:
             return 0, {}
@@ -499,7 +499,7 @@ class Library:
                     removed.add(r["path"])  # read-only: hide it instead
                 favorites.discard(r["path"])
                 phone = r["path"][len(UPLOADS_PREFIX):] if r["path"].startswith(UPLOADS_PREFIX) else r["path"]
-                if phone.startswith("DCIM/"):
+                if phone.startswith(tuple(f + "/" for f in core.PHONE_FOLDERS)):
                     phone_paths[phone] = r["size"]
                 db.execute("DELETE FROM media WHERE id = ?", (r["id"],))
                 self._drop_cached(r["id"])

@@ -10,8 +10,9 @@ An upload is sent in pieces so a dropped connection resumes instead of starting 
              files it under Uploads/<year-month>/ with the photo's date as its file time.
 
 The desktop app (desktop/photosync_app) uses the same steps, and also sends the file's path on
-the phone (DCIM/100APPLE/IMG_0001.HEIC) and the SHA-1 the phone computed for it. The file is then
-filed at Uploads/DCIM/... instead, the whole file is checked against that SHA-1, and the path is
+the phone (DCIM/100APPLE/IMG_0001.HEIC, or PhotoData/CPLAssets/... for a photo the phone downloaded
+from iCloud) and the SHA-1 the phone computed for it. The file is then filed at that path under
+Uploads/ instead, the whole file is checked against that SHA-1, and the path is
 remembered so the app knows not to send it again (see phone_manifest).
 
 The quick fingerprint is SHA-256 over the size and the first and last 64 KiB. Two files with the
@@ -57,11 +58,13 @@ def quick_fingerprint(path, size=None):
 
 
 def safe_phone_path(path):
-    """A path on the phone like DCIM/100APPLE/IMG_0001.HEIC, checked so it can't leave DCIM/."""
+    """A path on the phone like DCIM/100APPLE/IMG_0001.HEIC or PhotoData/CPLAssets/group12/<UUID>.JPG,
+    checked so it can't leave those folders (core.PHONE_FOLDERS)."""
     path = posixpath.normpath(str(path).replace("\\", "/"))
-    parts = path.split("/")
-    if (len(parts) < 2 or parts[0] != "DCIM" or any(p in ("", ".", "..") or p.startswith(".") for p in parts)
-            or not re.fullmatch(r"[\w .()+-]+", "".join(parts[1:]))):
+    folder = next((f for f in core.PHONE_FOLDERS if path.startswith(f + "/")), None)
+    parts = path[len(folder) + 1:].split("/") if folder else []
+    if (not parts or any(p in ("", ".", "..") or p.startswith(".") for p in parts)
+            or not re.fullmatch(r"[\w .()+-]+", "".join(parts))):
         raise UploadError("Bad path on the phone.")
     return path
 
@@ -200,7 +203,7 @@ class Uploads:
         """{path on the phone: size} for everything already backed up from this phone: the
         rsync'd backup (older laptop syncs), files the desktop app uploaded, and ones it found were
         already here under another name. The desktop app only sends what isn't listed."""
-        manifest = {**core.index_dcim(self.library.phone_dir), **core.index_dcim(self.library.upload_dir)}
+        manifest = {**core.index_phone_files(self.library.phone_dir), **core.index_phone_files(self.library.upload_dir)}
         return {**{p.replace(os.sep, "/"): s for p, s in manifest.items()}, **self._ledger()}
 
     # ------------------------------------------------ helpers
