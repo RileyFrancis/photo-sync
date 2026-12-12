@@ -17,13 +17,14 @@ from tkinter.scrolledtext import ScrolledText
 
 import httpx
 
-from . import __version__, config
+from . import __version__, config, updates
 from .backup import Backup, Reporter, fmt_bytes, fmt_duration
 from .client import Client, ServerError, friendly
 from .phone import Phone, connected_udids, explain
 
 STATE_FILE = os.path.join(config.CONFIG_DIR, "state.json")
 POLL_SECONDS = 2
+UPDATE_CHECK_SECONDS = 6 * 3600  # also checked when the app opens
 # A few common models; anything else shows its identifier (e.g. "iPhone17,1").
 MODELS = {
     "iPhone14,7": "iPhone 14", "iPhone14,8": "iPhone 14 Plus", "iPhone15,2": "iPhone 14 Pro",
@@ -90,6 +91,9 @@ class App:
         self.phone_message = "Looking for your iPhone…"
         self.phone_infos = {}      # udid -> info, so each phone is only connected to once
         self.stop_polling = threading.Event()
+        self.update = None         # a newer release (updates.Update), once found
+        self.updating = False
+        self.update_cancel = threading.Event()
 
         root.title("Photo Sync")
         self._build()
@@ -98,6 +102,7 @@ class App:
         root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
         self._show_last_backup()
         threading.Thread(target=self._poll_phone, daemon=True).start()
+        threading.Thread(target=self._check_updates, daemon=True).start()
         root.after(100, self._drain)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         if not config.is_complete(self.settings):
@@ -167,7 +172,10 @@ class App:
         self.log_box.tag_configure("ok", foreground="#1a7f37")
         self.log_box.tag_configure("warn", foreground="#9a6700")
         self.log_box.tag_configure("error", foreground="#cf222e")
-        ttk.Label(outer, text=f"Version {__version__}", style="Muted.TLabel").pack(anchor="e", pady=(6, 0))
+        footer = ttk.Frame(outer)
+        footer.pack(fill="x", pady=(6, 0))
+        ttk.Label(footer, text=f"Version {__version__}", style="Muted.TLabel").pack(side="right")
+        self.update_button = ttk.Button(footer, command=self.start_update)  # shown once an update is found
         self._update_button()
         self.wrapping = [self.phone_detail, self.status, self.detail]
         outer.bind("<Configure>", lambda e: [w.configure(wraplength=max(200, e.width - 40)) for w in self.wrapping])
@@ -194,7 +202,10 @@ class App:
         if self.running:
             self.button.configure(text="Stop", state="normal")
         else:
-            self.button.configure(text="Back up now", state="normal" if self.phone else "disabled")
+            self.button.configure(text="Back up now",
+                                  state="normal" if self.phone and not self.updating else "disabled")
+        if self.update:
+            self.update_button.configure(state="disabled" if self.running or self.updating else "normal")
 
     def _show_phone(self):
         if self.phone:
@@ -235,6 +246,8 @@ class App:
         if self.running:
             self.cancel.set()
             self.button.configure(text="Stopping…", state="disabled")
+            return
+        if self.updating:
             return
         if not config.is_complete(self.settings):
             self.open_settings()
@@ -311,6 +324,95 @@ class App:
             bits.append(p["file"].rsplit("/", 1)[-1])
         self.detail.configure(text=" · ".join(bits))
 
+    # ------------------------------------------------ updates
+
+    def _check_updates(self):
+        """Background thread: look for a newer release now and every few hours."""
+        while not self.stop_polling.is_set():
+            try:
+                self.q.put(("update", updates.check()))
+            except Exception:
+                pass  # offline, or GitHub unreachable: try again later
+            self.stop_polling.wait(UPDATE_CHECK_SECONDS)
+
+    def _show_update(self, update):
+        if not update or update == self.update:
+            return
+        self.update = update
+        if update.asset:
+            self.update_button.configure(text=f"Update to {update.version}")
+            self.log(f"Photo Sync {update.version} is available. Press \"Update to {update.version}\" "
+                     f"(bottom right) to install it.")
+        else:
+            self.update_button.configure(text=f"Get version {update.version}")
+            self.log(f"Photo Sync {update.version} is available on the releases page.")
+        self.update_button.pack(side="right", padx=(0, 10))
+        self._update_button()
+
+    def start_update(self):
+        update = self.update
+        if not update or self.updating:
+            return
+        if not update.asset:  # e.g. run from source: nothing to replace
+            webbrowser.open(update.page)
+            return
+        if self.running:
+            messagebox.showinfo("Photo Sync", "Wait for the backup to finish, then update.")
+            return
+        size = f" ({fmt_bytes(update.size)})" if update.size else ""
+        if not messagebox.askyesno("Photo Sync", f"Update Photo Sync to version {update.version}?\n\n"
+                                                 f"The update will download{size} and Photo Sync will restart."):
+            return
+        self.updating = True
+        self.update_cancel.clear()
+        self._update_button()
+        self.bar.configure(mode="determinate", value=0)
+        self.status.configure(text="Downloading the update…")
+        self.log(f"Updating to {update.version}…")
+        threading.Thread(target=self._update_thread, args=(update,), daemon=True).start()
+
+    def _update_thread(self, update):
+        kind = updates.install_kind()
+
+        def progress(done, total):
+            self.q.put(("update_progress", (done, total)))
+        try:
+            if kind == "appimage":
+                path = updates.install_appimage(update, progress, self.update_cancel)
+            else:
+                path = updates.download_windows_installer(update, progress, self.update_cancel)
+            self.q.put(("update_done", (kind, path, None)))
+        except updates.UpdateError as e:
+            self.q.put(("update_done", (kind, None, str(e))))
+        except OSError as e:
+            self.q.put(("update_done", (kind, None, f"Couldn't install the update: {e.strerror or e}")))
+
+    def _show_update_progress(self, done, total):
+        if total:
+            self.bar.configure(value=round(done / total * 1000))
+            self.status.configure(text=f"Downloading the update… {fmt_bytes(done)} of {fmt_bytes(total)}")
+
+    def _finish_update(self, kind, path, error):
+        if error:
+            self.updating = False
+            self.bar.configure(value=0)
+            self.status.configure(text="The update wasn't installed.")
+            self.log(error, "error")
+            self._update_button()
+            return
+        try:
+            if kind == "appimage":
+                updates.restart_appimage(path)
+            else:
+                updates.run_windows_installer(path)
+        except OSError as e:
+            self.updating = False
+            self.status.configure(text="The update wasn't installed.")
+            self.log(f"Couldn't start the new version: {e.strerror or e}", "error")
+            self._update_button()
+            return
+        self._quit()
+
     # ------------------------------------------------ queue from background threads
 
     def _drain(self):
@@ -331,6 +433,12 @@ class App:
                     self.log(*value)
                 elif kind == "done":
                     self._finish(*value)
+                elif kind == "update":
+                    self._show_update(value)
+                elif kind == "update_progress":
+                    self._show_update_progress(*value)
+                elif kind == "update_done":
+                    self._finish_update(*value)
         except queue.Empty:
             pass
         self.root.after(100, self._drain)
@@ -352,7 +460,11 @@ class App:
         if self.running and not messagebox.askyesno(
                 "Photo Sync", "A backup is running. Stop it and quit?\n\nEverything sent so far is kept."):
             return
+        self._quit()
+
+    def _quit(self):
         self.cancel.set()
+        self.update_cancel.set()
         self.stop_polling.set()
         self.root.destroy()
 

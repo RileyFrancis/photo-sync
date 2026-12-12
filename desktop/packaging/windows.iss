@@ -41,3 +41,5 @@ FinishedLabel=Photo Sync is installed.%n%nTo connect to an iPhone, Windows also 
 
 [Run]
 Filename: "{app}\PhotoSync.exe"; Description: "Open Photo Sync now"; Flags: nowait postinstall skipifsilent
+; The app updates itself by running this installer silently (photosync_app/updates.py): start it again after.
+Filename: "{app}\PhotoSync.exe"; Flags: nowait; Check: WizardSilent

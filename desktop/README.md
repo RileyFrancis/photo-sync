@@ -25,6 +25,13 @@ Download the installer for your computer from the
    `chmod +x PhotoSync-x86_64.AppImage` (or *Properties → Allow executing as program*).
 3. Double-click it. After the first launch, Photo Sync also appears in your applications menu.
 
+### Updating
+Photo Sync checks for a new release when it opens (and every 6 hours while it's open). When there
+is one, an **Update to x.y.z** button appears at the bottom right: press it and the app downloads
+the new version, checks it against the release's SHA-256 checksum, installs it and restarts.
+Updating waits until any backup has finished. Versions before 1.0.4 can't update themselves:
+install 1.0.4 once by hand.
+
 ## First run
 1. In **Settings**, enter the same username and password you use for the photo website. Press
    **Test connection** to check them, then **Save**. The password is stored in the system keychain.
@@ -57,6 +64,7 @@ Releases are built by GitHub Actions (`.github/workflows/build-desktop.yml`). To
   then streams each new file in 8 MB pieces through the server's resumable upload API
   (`/api/<udid>/upload/...`). It sends the file's path on the phone and the phone's SHA-1 along with it.
 - `ui.py` is the Tkinter window; `config.py` holds the settings.
+- `updates.py` finds newer releases on GitHub and installs them (see its docstring for how, per platform).
 - Photos are read from the camera roll (`DCIM/`) and from `PhotoData/CPLAssets/`, where the phone
   keeps originals it downloaded from iCloud Photos. The phone's Photos database decides what's
   skipped (hidden, Recently Deleted, leftovers that aren't in the library) and how many photos are
